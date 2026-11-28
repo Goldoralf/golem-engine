@@ -296,13 +296,27 @@ local function read_json (path)
 	return ok and v or nil
 end
 
+-- L'ÉTAGE DE SORTIE (golem docs/output-stage.md, golem_outstage.lua) : `map` = port physique -> entrée du bus de sa paire.
+-- `physical (false)` rend l'entrée du bus à la place du port couvert : toute route qui se relie « à la carte » passe par
+-- le bus (limiteur, EQ de salle, comp), sans que les services le sachent. `OSR.raw ()` : les vrais ports (le bus lui-même).
+-- UNE table GLOBALE (comme INPUT_METERS_N) : le bloc principal est pile à la limite des 200 variables locales de Lua.
+OSR = { map = {}, mod = nil }
 local function physical (want_capture)
 	local out = {}
 	local _, t = AudioEngine:get_backend_ports ("", ARDOUR.DataType ("audio"),
 		ARDOUR.PortFlags.IsPhysical | (want_capture and ARDOUR.PortFlags.IsOutput or ARDOUR.PortFlags.IsInput),
 		C.StringVector ())
 	for p in t[4]:iter () do out[#out + 1] = p end
+	if not want_capture and not OSR.raw_mode then
+		for k, p in ipairs (out) do out[k] = OSR.map[p] or p end
+	end
 	return out
+end
+OSR.raw = function ()
+	OSR.raw_mode = true
+	local ok, out = pcall (physical, false)
+	OSR.raw_mode = nil
+	return ok and out or {}
 end
 
 local function physical_midi ()
@@ -555,7 +569,9 @@ local function clear_routes ()
 		if not r:is_master () and not r:is_monitor () and not r:is_auditioner ()
 		   and not r:name ():find ("^golem:in%d") and not r:name ():find ("^golem:rec:")
 		   and r:name () ~= "golem:click" and r:name () ~= "golem:drums" and not r:name ():find ("^golem:std")
-		   and not r:name ():find ("^golem:backing") and r:name () ~= "golem:sample" and r:name () ~= "golem:looper" and r:name () ~= "golem:clock" then rl:push_back (r) end
+		   and not r:name ():find ("^golem:backing") and r:name () ~= "golem:sample" and r:name () ~= "golem:looper" and r:name () ~= "golem:clock"
+		   and not r:name ():find ("^golem:out:") and not r:name ():find ("^golem:aux:") and not r:name ():find ("^golem:limit:")
+		   then rl:push_back (r) end   -- l'étage de sortie (et le limiteur de la prise) est du rig
 	end
 	-- RENOMMÉES AVANT D'ÊTRE RETIRÉES : la surface OSC garde ses strips (shared_ptr) jusqu'à son prochain recalcul de
 	-- banques ; la route survit, ses PORTS aussi, et recréer une route du même nom échouait (« Port already exists »,
@@ -775,7 +791,7 @@ end
 local function apply_out (r, spec)
 	local lv = spec.mixer and RIG.mixer[spec.mixer] or nil
 	local db = tonumber (lv and lv.db) or 0
-	if db > 0 then db = 0 end
+	if db > 10 then db = 10 end   -- le trim du mixer monte jusqu'à +10 dB (golem bridge/mixer.py, 2026-11-28)
 	local cut = db <= -60
 	local mute = spec.mute == true or (lv and lv.mute == true) or cut
 	r:mute_control ():set_value (mute and 1 or 0, NG)
@@ -912,6 +928,12 @@ end
 local function materialize (plan)
 	local t0 = now_s ()
 	xr_hold ()
+	-- L'ÉTAGE DE SORTIE d'abord (créé ou réglé, plugins chargés pendant ce gel) : les routes qu'on va relier « à la
+	-- carte » y passeront par `physical`. Avant clear_routes : ses routes comptent dans la base des strips OSC.
+	if OSR.mod and type (plan.outstage) == "table" then
+		MAT_STEP = "étage de sortie"
+		OSR.mod.apply (plan.outstage, true)
+	end
 	clear_routes ()
 	RIG.preset = plan.preset
 	local ins, outs = physical (true), physical (false)
@@ -1036,6 +1058,7 @@ local function materialize (plan)
 		if rc ~= 0 then log ("  lien d'entrée refusé " .. l[1]:name () .. " <- " .. tostring (l[2]) .. " (" .. tostring (rc) .. ")") end
 	end
 	write_livemap ()
+	if OSR.mod then pcall (OSR.mod.sends) end         -- les envois AUX des routes neuves (post-fader)
 	if LOOPER.wire then LOOPER.wire (plan.looper) end -- les boucles écoutent les lanes du nouveau rig (ou se taisent)
 	if REC.on then rec_link () end                    -- une prise en cours suit le nouveau son
 	xr_release ()
@@ -1201,7 +1224,9 @@ local function dump ()
 		blocks[id] = { ssid = b.ssid, fx = b.fx, enabled = pi:enabled (), active = b.proc:active (), params = vals, key = key,
 			preset = b.preset_sig, midi = b.midi_sent and #b.midi_sent or nil, plugin = b.proc:display_name () }
 	end
-	write_file (DUMP, json_encode ({ preset = RIG.preset or "", tracks = tracks, blocks = blocks, at = os.time () }))
+	-- l'étage de sortie (golem_outstage.lua) : ses routes, leurs plugins, leurs liens, les envois AUX des sources
+	local stage = OSR.mod and OSR.mod.describe () or nil
+	write_file (DUMP, json_encode ({ preset = RIG.preset or "", tracks = tracks, blocks = blocks, outstage = stage, at = os.time () }))
 end
 
 -- ── le réglage audio (lot A2.2) : le buffer change À CHAUD — moteur arrêté puis relancé, la session reste (26 ms
@@ -2559,9 +2584,18 @@ rec_link = function ()
 		elseif t.di then
 			if ins[t.di] then link (t.route:input ():audio (0), ins[t.di]) end
 		else
+			-- LE MIX passe par le limiteur de la prise (golem_outstage, « golem:limit:rec ») quand l'étage de sortie existe :
+			-- la piste enregistre son ENTRÉE, avant ses plugins — le limiteur doit être EN AMONT, sur un bus à part
+			local dst = t.route
+			local lim = t.all and OSR.mod and OSR.mod.rec_limiter (false) or nil
+			if lim then
+				lim:input ():disconnect_all ()
+				for ch = 0, 1 do link (t.route:input ():audio (ch), lim:output ():audio (ch):name ()) end
+				dst = lim
+			end
 			local function from (r)
 				local n = r:output ():n_ports ():n_audio ()
-				for ch = 0, 1 do link (t.route:input ():audio (ch), r:output ():audio (math.min (ch, n - 1)):name ()) end
+				for ch = 0, 1 do link (dst:input ():audio (ch), r:output ():audio (math.min (ch, n - 1)):name ()) end
 			end
 			for name, spec in pairs (RIG.specs) do
 				local r = RIG.routes[name]
@@ -2580,6 +2614,9 @@ rec_link = function ()
 			if sr and (t.all or t.service == "sample") then from (sr) end
 			local lr = LOOPER.loops and LOOPER.route                      -- les boucles qui tournent aussi
 			if lr and (t.all or t.service == "looper") then from (lr) end
+			-- les retours de réverbe et de delay de l'étage de sortie : dans le MIX (golem docs/output-stage.md §6, §9),
+			-- jamais sur une piste à eux ; la correction de salle (EQ, comp du bus) n'y est pas
+			if t.all and OSR.mod then for _, ar in ipairs (OSR.mod.aux_routes ()) do from (ar) end end
 		end
 		log ("  prise : " .. tname .. " <- " .. n_ok .. " lien(s)" .. (n_bad > 0 and (", " .. n_bad .. " REFUSÉ(S)") or ""))
 	end
@@ -3429,6 +3466,8 @@ local ACTIONS = {
 			if r and spec.mixer then apply_out (r, spec); n = n + 1 end
 		end
 		service_mix ()
+		-- l'étage de sortie : des VALEURS seulement (aucune route créée, aucun plugin chargé pendant qu'on joue)
+		if OSR.mod and type (c.outstage) == "table" then OSR.mod.apply (c.outstage, false) end
 		log ("mixer : " .. n .. " route(s) de sortie")
 	end,
 	rig_verify = function (c) verify_files () end,
@@ -3684,6 +3723,10 @@ local function purge_routes ()
 end
 
 local function main ()
+	-- LE TRIM DU MIXER MONTE À +10 dB (golem bridge/mixer.py, 2026-11-28 : le clic doit pouvoir être vraiment plus fort).
+	-- Le fader d'une route d'Ardour s'arrête à « max-gain », +6 dB par défaut : un +10 demandé restait à +6,02 (banc
+	-- check-engine-ardour, 2026-11-28). Relevé AVANT la session : la borne d'un fader est prise à la création de la route.
+	pcall (function () ARDOUR.config ():set_max_gain (ARDOUR.DSP.dB_to_coefficient (10)) end)
 	open_session ()
 	local okp, errp = pcall (purge_routes)
 	if not okp then log ("ÉCHEC nettoyage de la session : " .. tostring (errp)) end
@@ -3719,6 +3762,33 @@ local function main ()
 	if not okrp then log ("ÉCHEC pistes de prise : " .. tostring (errrp)) end
 	local okck, errck = pcall (MIDICLOCK.ensure)          -- après tout le reste : elle ne déplace le strip de personne
 	if not okck then log ("ÉCHEC horloge MIDI : " .. tostring (errck)) end
+	-- L'ÉTAGE DE SORTIE (golem_outstage.lua) : EN DERNIER, comme l'horloge ; posé tout de suite depuis le fichier que le
+	-- bridge écrit (presets/.output-stage.json) — le limiteur est là avant le premier rappel
+	local okos, erros = pcall (function ()
+		OSR.mod = dofile (HERE .. "/golem_outstage.lua") ({
+			log = log, NG = NG, first = first, set_params = set_params, no_output = no_output, write_file = write_file,
+			json_encode = json_encode, read_json = read_json, map = OSR.map, raw_outs = OSR.raw,
+			gone = function (r) GONE = GONE + 1; r:set_name ("golem-gone-" .. GONE) end,
+			-- les routes-sources et leur id de tranche : les lanes du rig qui sortent, les services, les parties du standard
+			sources = function ()
+				local out = {}
+				for name, spec in pairs (RIG.specs) do
+					local r = RIG.routes[name]
+					if r and spec.mixer and spec.out and #spec.out > 0 then out[#out + 1] = { src = spec.mixer, route = r } end
+				end
+				for src, get in pairs (SERVICE_MIX) do
+					local r = get ()
+					if r then out[#out + 1] = { src = src, route = r } end
+				end
+				for id, part in pairs (STD_PARTS and STD_PARTS () or {}) do
+					if part.route then out[#out + 1] = { src = "std-" .. id, route = part.route } end
+				end
+				return out
+			end,
+		})
+		OSR.mod.boot (ROOT .. "/presets/.output-stage.json")
+	end)
+	if not okos then log ("ÉCHEC étage de sortie : " .. tostring (erros)) end
 	local osc = activate_osc ()
 	-- une commande posée AVANT ce process n'est jamais exécutée (même règle que golem_watch REAPER) : accusée seulement
 	local last, last_raw = 0, nil
@@ -3781,6 +3851,10 @@ local function main ()
 			pcall (std_publish)
 		end
 		pcall (tuner_publish)
+		if OSR.mod then
+			local ok, err = pcall (OSR.mod.tick, now_s (), ROOT .. "/presets/.bus.json")
+			if not ok then log ("ÉCHEC étage de sortie : " .. tostring (err)) end
+		end
 		do
 			local ok, err = pcall (backing_tick)
 			if not ok then log ("ÉCHEC backing : " .. tostring (err)) end
