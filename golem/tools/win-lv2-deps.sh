@@ -40,10 +40,13 @@ rm -rf zc && 7z x -y -ozc zconvolver.exe >/dev/null
 b=$(find zc -type d -name zeroconvo.lv2 | head -1); [ -n "$b" ] || { echo "zeroconvo.lv2 not in the installer" >&2; exit 1; }
 rm -rf "$OUT/zeroconvo.lv2" && cp -r "$b" "$OUT/"
 
-# sfizz : the bundle inside the official Inno Setup installer, plus the controllers.ttl its build generates
-fetch "$SFIZZ_URL" "$SFIZZ_SHA" sfizz.exe
-rm -rf sfizz && innoextract -s -d sfizz sfizz.exe
-b=$(find sfizz -type d -name sfizz.lv2 | head -1); [ -n "$b" ] || { echo "sfizz.lv2 not in the installer" >&2; exit 1; }
+# sfizz : the bundle inside the official Inno Setup installer, plus the controllers.ttl its build generates.
+# The installer and the folder it is extracted to must not share a stem: MSYS2 (like Cygwin) resolves "sfizz" to
+# "sfizz.exe" when no "sfizz" exists, so `rm -rf sfizz` deleted the installer on a clean machine (first CI build,
+# 2026-11-29: innoextract "Could not open file").
+fetch "$SFIZZ_URL" "$SFIZZ_SHA" sfizz-setup.exe
+rm -rf sfizz-x && innoextract -s -d sfizz-x sfizz-setup.exe
+b=$(find sfizz-x -type d -name sfizz.lv2 | head -1); [ -n "$b" ] || { echo "sfizz.lv2 not in the installer" >&2; exit 1; }
 rm -rf "$OUT/sfizz.lv2" && cp -r "$b" "$OUT/"
 python "$HERE/sfizz_controllers_ttl.py" "$OUT/sfizz.lv2/controllers.ttl" >/dev/null
 
