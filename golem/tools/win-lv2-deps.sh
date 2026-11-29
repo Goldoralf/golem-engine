@@ -24,7 +24,7 @@ fetch() {   # url sha file : downloaded once, checked every time
   [ -f "$3" ] || { curl -fsSL -o "$3.part" "$1" && mv "$3.part" "$3"; }
   echo "$2  $3" | sha256sum -c --quiet - || { echo "$3: sha256 mismatch — not used" >&2; rm -f "$3"; exit 1; }
 }
-pacman -S --needed --noconfirm p7zip mingw-w64-ucrt-x86_64-innoextract mingw-w64-ucrt-x86_64-lv2 unzip make git >/dev/null
+pacman -S --needed --noconfirm p7zip mingw-w64-ucrt-x86_64-innoextract mingw-w64-ucrt-x86_64-lv2 mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-pkgconf unzip make git >/dev/null
 mkdir -p "$SRC" "$OUT"
 cd "$SRC"
 
