@@ -8,6 +8,8 @@
 #   · --cxx17: gcc 16 defaults to C++20, where Ardour's u8"…" literals become char8_t and no longer compile.
 #   · COMSPEC exported: waf runs its rules through Python's subprocess with a shell; without COMSPEC (an MSYS2 login
 #     shell started from another bash does not always keep it) every such rule fails with cmd.exe's "syntax error".
+#   · --check-c-compiler=gcc --check-cxx-compiler=g++: waf tries MSVC first on Windows; a machine with Visual Studio
+#     (the CI runner) configured against it and found no boost.
 #   · --windows-key=Mod4: the default "Mod4><Super" holds shell redirection characters; the engine has no keys anyway.
 #   · backends portaudio,dummy: PortAudio is the Windows audio backend; the dummy backend serves the benches.
 #   · ASIO (2026-11-20): MSYS2's PortAudio has no ASIO. golem/tools/win-portaudio-asio.sh builds one with Steinberg's
@@ -29,6 +31,6 @@ export COMSPEC="${COMSPEC:-$(cygpath -w "${SYSTEMROOT:-C:\\Windows}")\\System32\
 if [ -f .deps/portaudio-asio/include/pa_asio.h ]; then
   export PKG_CONFIG_PATH="$(pwd)/.deps/portaudio-asio/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
-python ./waf configure --program-name="Golem Engine" --dist-target=mingw --no-dr-mingw --cxx17 --windows-key=Mod4 \
+python ./waf configure --check-c-compiler=gcc --check-cxx-compiler=g++ --program-name="Golem Engine" --dist-target=mingw --no-dr-mingw --cxx17 --windows-key=Mod4 \
   --with-backends=portaudio,dummy --optimize --no-lrdf --no-phone-home --no-nls
 python ./waf build -j"$(nproc)"
