@@ -166,6 +166,7 @@ end
 
 local function now_s () return ARDOUR.LuaAPI.monotonic_time () / 1e6 end
 
+
 -- ── les commandes ────────────────────────────────────────────────────────────────────────────────────
 local DEVICE_OPEN, N_IN, N_OUT, MIDI_IN, MIDI_OUT = nil, 0, 0, {}, {}
 
@@ -2431,6 +2432,28 @@ local PERF = ROOT .. "/presets/.perf.json"
 local PERFSRC = ROOT .. "/presets/.perfsrc.json"
 local TAKE = ROOT .. "/presets/.engine-take.json"
 REC = { on = false, stopping = nil, tracks = {}, file = nil, started = nil, error = "", pos = nil, pos_at = nil }
+
+-- ── L'HEURE EXACTE DU PREMIER ÉCHANTILLON (golem docs/recording-timecode.md) ─────────────────────────────────────────
+-- os.time () ne donne que la seconde ; monotonic_time la microseconde, mais pas l'heure du jour. À chaque front de
+-- seconde vu par la boucle, « os.time () - now_s () » est l'écart entre les deux — un peu trop PETIT, jamais trop
+-- grand : le tick arrive après le front. Le plus grand des 64 derniers (une minute) est le plus juste, à quelques ms ;
+-- une fenêtre et pas un maximum de toujours : l'horloge du PC est ajustée en douce par la synchro réseau, et un saut
+-- d'heure vide la fenêtre. Même calcul que golem_perfrec.lua sous REAPER.
+REC.wall = { last = nil, cands = {}, off = nil }   -- ⚠ pas une locale : le fichier est à la limite Lua de 200
+function REC.wall_tick ()
+	local s = os.time ()                             -- D'ABORD la seconde, PUIS l'horloge fine : jamais trop grand
+	local m = now_s ()
+	if REC.wall.last and s ~= REC.wall.last then
+		local c = s - m
+		if REC.wall.off and math.abs (c - REC.wall.off) > 0.5 then REC.wall.cands = {} end
+		REC.wall.cands[#REC.wall.cands + 1] = c
+		if #REC.wall.cands > 64 then table.remove (REC.wall.cands, 1) end
+		local best = nil
+		for _, v in ipairs (REC.wall.cands) do if not best or v > best then best = v end end
+		REC.wall.off = best
+	end
+	REC.wall.last = s
+end
 REC_COUNT = function () local n = 0; for _, t in pairs (REC.tracks) do if not t.pooled then n = n + 1 end end; return n end
 -- ── LES PISTES DE PRISE PERMANENTES (2026-11-17, mesuré sur la vraie carte à 192 échantillons) ───────────────────────
 -- Créer puis retirer les pistes d'une prise refait le graphe du moteur : 5 décrochages à chaque prise, en plein jeu.
@@ -2457,7 +2480,8 @@ local function perf_publish (recording)
 		end
 		return
 	end
-	write_file (PERF, json_encode ({ recording = recording, file = REC.file or "", started_at = REC.started or "", error = REC.error or "" }))
+	write_file (PERF, json_encode ({ recording = recording, file = REC.file or "", started_at = REC.started or "", error = REC.error or "",
+		started_epoch_ms = (not recording) and REC.epoch_ms or nil }))
 end
 
 local function rec_new (name, nch, label)
@@ -2712,6 +2736,7 @@ local function perf_start (c)
 		Session:request_roll (ARDOUR.TransportRequestSource.TRS_UI)
 	end
 	REC.on, REC.pos, REC.pos_at = true, -1, now_s ()
+	REC.pair, REC.epoch_ms, REC.rolled_at = nil, nil, now_s ()
 	perf_publish (true)
 	log (string.format ("prise : départ (%s, %d piste(s), prête en %.0f ms) -> %s", mode, REC_COUNT (), (now_s () - t0) * 1000, REC.file))
 end
@@ -2854,7 +2879,24 @@ local function perf_finalize ()
 		REC.discard_later (discard)                      -- les fichiers bruts d'une prise en erreur, eux, restent
 		return
 	end
+	REC.epoch_ms = nil
+	if REC.pair and REC.wall.off then
+		local origin = nil
+		for _, t in ipairs (tracks) do
+			for _, sg in ipairs (t.segments) do if not origin or sg.pos < origin then origin = sg.pos end end
+		end
+		if origin then
+			local rate = Session:nominal_sample_rate ()
+			REC.epoch_ms = math.floor ((REC.pair.m + REC.wall.off - (REC.pair.pos - origin) / rate) * 1000 + 0.5)
+			-- le calage et le couple, au journal : de quoi refaire le calcul à la main si une vidéo ne tombe pas juste
+			log (string.format ("prise : premier échantillon à %s.%03d (horloge calée sur %d front(s), écart %.4f s ; "
+				.. "couple %.4f s = échantillon %d, origine %d, %d Hz)",
+				os.date ("%H:%M:%S", math.floor (REC.epoch_ms / 1000)), REC.epoch_ms % 1000, #REC.wall.cands,
+				REC.wall.off, REC.pair.m, REC.pair.pos, origin, rate))
+		end
+	end
 	write_file (TAKE, json_encode ({ root = ROOT, file = REC.file, mode = REC.mode, started_at = REC.started,
+		started_epoch_ms = REC.epoch_ms,
 		sample_rate = Session:nominal_sample_rate (), tracks = tracks,
 		preview = preview and { out = preview.out, seq = preview.seq or 0, scene = preview.scene or "", extra = preview.extra } or nil }))
 	REC.preview = nil
@@ -2976,6 +3018,11 @@ local function perf_tick ()
 		end
 	elseif REC.on then
 		local p = Session:transport_sample ()
+		-- le couple (instant fin, position) : une fois le transport lancé et stable — la position des régions, à la fin,
+		-- dira combien de temps avant lui le premier échantillon est tombé
+		if not REC.pair and REC.rolled_at and now_s () - REC.rolled_at > 0.5 and p > 0 and p ~= REC.pos then
+			REC.pair = { m = now_s (), pos = p }
+		end
 		if p ~= REC.pos then REC.pos, REC.pos_at = p, now_s ()
 		elseif now_s () - REC.pos_at > 3.0 then
 			REC.error = "the audio engine stopped while recording — check the sound card"
@@ -3815,6 +3862,7 @@ local function main ()
 	write_file (STATUS, json_encode (status ()))
 	while true do
 		xr_tick ()
+		pcall (REC.wall_tick)
 		local raw = read_file (CMD)
 		if raw and raw ~= "" and raw ~= last_raw then
 			last_raw = raw                            -- un rappel emporte son plan : ne pas le redécoder à chaque tick
