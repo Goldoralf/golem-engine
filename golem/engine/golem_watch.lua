@@ -702,9 +702,21 @@ local SAMPLE = { route = nil, proc = nil, blocks = {}, order = {}, gen = 0, queu
 -- le looper : sa route, le câblage de ses boucles sur les lanes du rig (`wire`), sa boucle (`tick`) — le fichier est à
 -- la limite des 200 variables locales de Lua : un service = UNE table, sa section dans un bloc `do`
 local LOOPER = { route = nil, proc = nil, ssid = 0, loops = nil, seq = nil, pub = "", at = 0 }
-local function set_tempo (bpm)
+-- LE TEMPO DE LA CHANSON MÈNE (golem docs/bars-format.md §6, lot 3) : une backing chargée avec sa carte des mesures a
+-- un tempo PAR SECTION (`.tempo.txt`, bridge/bars.py tempo_segments). Ici la TempoMap d'Ardour reste FIXE pendant la
+-- chanson — au tempo de sa 1re section, posé AVANT les stems : ils sont en temps musical (la session est en BeatTime),
+-- une TempoMap qui bouge en pleine chanson changerait leur longueur et les couperait. Chaque section POUSSE son tempo
+-- à ce qui joue en mesure (click libre, horloge MIDI, boîte à rythmes, arpégiateur) quand le transport y entre ; le
+-- click du morceau, lui, joue les vrais temps. Un rappel ou une scène pendant la chanson NOTE son tempo (`want`) sans
+-- le poser ; il revient au déchargement. Une table GLOBALE : le fichier est à la limite des 200 locales.
+SONGTEMPO = { segs = nil, idx = nil, want = nil, bpm = nil }
+local function set_tempo (bpm, song)
 	bpm = tonumber (bpm)
 	if not bpm or bpm < 20 or bpm > 400 then return end
+	if not song then
+		SONGTEMPO.want = bpm
+		if SONGTEMPO.segs then log ("  tempo " .. bpm .. " BPM noté, pas posé : la carte de la chanson mène"); return end
+	end
 	local cur = Temporal.TempoMap.read ():quarters_per_minute_at (Temporal.timepos_t (0))
 	if math.abs (cur - bpm) < 0.01 then return end
 	local tm = Temporal.TempoMap.write_copy ()
@@ -842,7 +854,8 @@ local function apply_state (plan)
 					if bs.preset then load_preset (b, bs.preset) end   -- l'état AVANT les potards, qui le retouchent
 					set_params (b, bs.params)
 					-- le tempo du morceau, pour un plugin qui joue en mesure sans lire le transport (l'arpégiateur)
-					if bs.bpm and plan.bpm then set_params (b, { { pid = "bpm", label = bs.bpm, value = plan.bpm } }) end
+					local bpm = SONGTEMPO.bpm or plan.bpm         -- une chanson à plusieurs tempos : celui de la section
+					if bs.bpm and bpm then set_params (b, { { pid = "bpm", label = bs.bpm, value = bpm } }) end
 					b.proc:to_insert ():enable (bs.enabled ~= false)
 					if bs.midi then send_midi (b, bs.midi, false) end
 				end
@@ -855,6 +868,74 @@ local function apply_state (plan)
 		end
 	end
 	return missing
+end
+
+-- le tempo d'une SECTION, poussé à ce qui joue en mesure — la TempoMap n'est pas touchée (cf. SONGTEMPO plus haut)
+SONGTEMPO.push = function (bpm)
+	SONGTEMPO.bpm = bpm
+	if CLICK_TEMPO then CLICK_TEMPO (bpm) end
+	if MIDICLOCK.tempo then MIDICLOCK.tempo (bpm) end
+	if DRUMS_TEMPO then DRUMS_TEMPO (bpm) end
+	for _, b in pairs (RIG.blocks) do
+		if b.spec and b.spec.bpm then set_params (b, { { pid = "bpm", label = b.spec.bpm, value = bpm } }) end
+	end
+end
+
+-- la carte d'une chanson : posée au chargement (`.tempo.txt`, lignes « secondes bpm »), retirée au déchargement
+SONGTEMPO.load = function (path)
+	local segs = {}
+	local f = path and io.open (path, "r")
+	if f then
+		for line in f:lines () do
+			local t, b = line:match ("^%s*([%d%.]+)%s+([%d%.]+)")
+			t, b = tonumber (t), tonumber (b)
+			if t and b and b >= 20 and b <= 400 then segs[#segs + 1] = { t, b } end
+		end
+		f:close ()
+	end
+	table.sort (segs, function (a, b) return a[1] < b[1] end)
+	if #segs == 0 then SONGTEMPO.clear ("chanson sans carte"); return end
+	SONGTEMPO.segs = nil
+	set_tempo (segs[1][2], true)                    -- AVANT les stems : leur longueur est comptée à ce tempo
+	SONGTEMPO.segs, SONGTEMPO.idx = segs, 1
+	SONGTEMPO.push (segs[1][2])
+	local parts = {}
+	for _, x in ipairs (segs) do parts[#parts + 1] = string.format ("%.1f s %.2f", x[1], x[2]) end
+	log ("  carte de tempo : " .. #segs .. " section(s) — " .. table.concat (parts, " · "))
+end
+
+SONGTEMPO.clear = function (why)
+	if not SONGTEMPO.segs then return end
+	SONGTEMPO.segs, SONGTEMPO.idx, SONGTEMPO.bpm = nil, nil, nil
+	-- sans tempo voulu (un preset sans bpm) : celui de la TempoMap, pour que rien ne reste à la dernière section
+	local want = SONGTEMPO.want or Temporal.TempoMap.read ():quarters_per_minute_at (Temporal.timepos_t (0))
+	log ("  carte de tempo retirée (" .. why .. "), tempo <- " .. want .. " BPM")
+	set_tempo (want, true)
+	SONGTEMPO.push (want)
+	SONGTEMPO.bpm = nil
+end
+
+-- la section où est le transport : son tempo est poussé quand on y entre (veilleur, ~30 ms)
+SONGTEMPO.follow = function (pos)
+	local segs = SONGTEMPO.segs
+	if not segs or #segs < 2 then return end
+	local k = 1
+	for i, x in ipairs (segs) do if x[1] <= pos + 1e-6 then k = i end end
+	if k ~= SONGTEMPO.idx then
+		SONGTEMPO.idx = k
+		SONGTEMPO.push (segs[k][2])
+		log (string.format ("  section à %.2f s : tempo %.2f BPM", pos, segs[k][2]))
+	end
+end
+
+-- la carte vue par une prise, relevée à son DÉPART : [[échantillon de session, bpm], …] (stems posés à 0 : la session
+-- EST la chanson) — bridge/engine/take_finalize.py en tire les tempos du MIDI
+SONGTEMPO.samples = function ()
+	local segs = SONGTEMPO.segs
+	if not segs or #segs < 2 then return nil end
+	local out, rate = {}, Session:nominal_sample_rate ()
+	for _, x in ipairs (segs) do out[#out + 1] = { math.floor (x[1] * rate + 0.5), x[2] } end
+	return out
 end
 
 local function write_livemap ()
@@ -1361,6 +1442,55 @@ local CLICK_JSON = ROOT .. "/presets/.click.json"
 local CLICK = { route = nil, proc = nil, linked = nil, bpm = 120,
 	st = { on = false, level = -12, beats = 4, den = 4, div = 1, groups = nil, clock = false, sync = true, out = "1-2", song = false, anchor = -1 } }
 
+-- LE CLICK DU MORCEAU (golem docs/bars-format.md §5, lot 3 ; sous REAPER : un item MIDI de golem_backing.lua) : les
+-- vrais temps de la backing (`.ticks.txt`, « ms accent » par ligne) posés dans la mémoire du DSP golem Click, deux
+-- entiers par temps — sa position en échantillons, son index dans la mesure (0 = le « 1 », 99 = inconnu : un temps lu
+-- avant le premier « 1 »). Le DSP les joue sur la position du transport. `song_n` = les temps RÉELLEMENT posés, publié
+-- dans .backing.json (`songclick`) : le bridge n'active le mode morceau que s'il y en a.
+CLICK.SONG0, CLICK.SONG_MAX = 8, 8192
+CLICK.song_load = function (path)
+	local list, k, rate = {}, nil, Session:nominal_sample_rate ()
+	local f = path and io.open (path, "r")
+	if f then
+		for line in f:lines () do
+			local ms, acc = line:match ("^(%d+)%s+(%d)")       -- ms négatif (levée avant 0) : rien ne s'y place
+			if ms then
+				if acc == "1" then k = 0 elseif k then k = k + 1 end
+				list[#list + 1] = { math.floor (tonumber (ms) / 1000 * rate + 0.5), (k and k < 99) and k or 99 }
+			end
+		end
+		f:close ()
+	end
+	if #list > CLICK.SONG_MAX then
+		log ("  click du morceau : " .. #list .. " temps, seuls les " .. CLICK.SONG_MAX .. " premiers sont joués")
+	end
+	CLICK.song_ticks = list
+	CLICK.song_write ()
+end
+CLICK.song_write = function ()
+	CLICK.song_n = 0
+	local list = CLICK.song_ticks or {}
+	if not CLICK.proc then return end
+	local pl = CLICK.proc:to_insert ():plugin (0)
+	-- la mémoire d'un click d'avant (2 entiers) n'a pas la place : l'écriture n'est pas bornée (dsp_filter.h)
+	if pl:parameter_count () < 10 then log ("  click du morceau : script du click périmé, rien posé"); return end
+	local lp = pl:to_luaproc ()
+	if lp:isnil () then return end
+	local shm, n = lp:shmem (), math.min (#list, CLICK.SONG_MAX)
+	-- l'ordre compte : le nombre à zéro d'abord (le DSP se tait), les temps, le nombre, PUIS la génération
+	shm:atomic_set_int (3, 0)
+	shm:atomic_set_int (2, shm:atomic_get_int (2) + 1)
+	for i = 1, n do
+		shm:atomic_set_int (CLICK.SONG0 + 2 * (i - 1), list[i][1])
+		shm:atomic_set_int (CLICK.SONG0 + 2 * (i - 1) + 1, list[i][2])
+	end
+	shm:atomic_set_int (3, n)
+	shm:atomic_set_int (2, shm:atomic_get_int (2) + 1)
+	CLICK.song_n = n
+	if n > 0 or #list > 0 then log ("  click du morceau : " .. n .. " temps posés") end
+	if CLICK_TEMPO then pcall (CLICK_TEMPO, CLICK.bpm) end      -- `Song` suit le nombre de temps posés
+end
+
 local function groups_mask (groups, num)
 	-- {3,2,2} -> les pulsations qui DÉMARRENT un groupe (0, 3, 5 -> 41) ; absent ou incohérent : le « 1 » seul
 	if type (groups) ~= "table" or #groups == 0 then return 1 end
@@ -1387,6 +1517,13 @@ local function ensure_click ()
 	r:input ():disconnect_all ()
 	r:output ():disconnect_all ()
 	local p = r:nth_plugin (0)
+	-- UNE SESSION GARDE SA COPIE DU SCRIPT (Ardour range le Lua d'un DSP dans la session) : un click d'avant le click
+	-- du morceau (9 paramètres, 2 entiers de mémoire) n'apprendrait jamais `Song` — on le remplace
+	if not p:isnil () and p:to_insert ():plugin (0):parameter_count () < 10 then
+		r:remove_processor (p, nil, true)
+		p = r:nth_plugin (0)
+		log ("  click : script de la session périmé, remplacé")
+	end
 	if p:isnil () then
 		p = ARDOUR.LuaAPI.new_luaproc (Session, "golem Click")
 		if p:isnil () then error ("golem Click introuvable (ARDOUR_DATA_PATH)") end
@@ -1394,6 +1531,7 @@ local function ensure_click ()
 	end
 	CLICK.route, CLICK.proc, CLICK.linked = r, p, nil
 	SERVICE_ROUTES = math.max (SERVICE_ROUTES, 1)
+	CLICK.song_write ()                            -- des temps chargés avant que le click existe
 end
 
 local function click_apply ()
@@ -1404,7 +1542,8 @@ local function click_apply ()
 		{ pid = "beats", label = "Beats", value = st.beats }, { pid = "div", label = "Div", value = st.div },
 		{ pid = "den", label = "Den", value = st.den }, { pid = "groups", label = "Groups", value = groups_mask (st.groups, st.beats) },
 		{ pid = "clock", label = "Clock", value = st.clock and 1 or 0 }, { pid = "bpm", label = "BPM", value = CLICK.bpm },
-		{ pid = "grid", label = "Grid", value = CLICK.grid and 1 or 0 } })
+		{ pid = "grid", label = "Grid", value = CLICK.grid and 1 or 0 },
+		{ pid = "song", label = "Song", value = (st.song and (CLICK.song_n or 0) > 0) and 1 or 0 } })
 	if CLICK.linked ~= st.out then                   -- la sortie n'est refaite que si elle change
 		local outs = physical (false)
 		local a, b = tostring (st.out):match ("^(%d+)%-(%d+)$")
@@ -1806,8 +1945,15 @@ local function std_cmd (c)
 		std_parts (c, true)
 		-- ARMÉE (la prise d'un standard) : au tempo de la prise, elle attend le transport et part avec lui
 		if c.arm and tonumber (c.bpm) and tonumber (c.bpm) >= 20 and tonumber (c.bpm) <= 400 then
-			STD.prev_bpm = STD.prev_bpm or Temporal.TempoMap.read ():quarters_per_minute_at (Temporal.timepos_t (0))
-			set_tempo (tonumber (c.bpm))
+			if SONGTEMPO.segs then
+				-- une chanson chargée tient la TempoMap (ses stems y sont comptés) : la grille seule prend le tempo de
+				-- la prise, sans toucher ni la carte ni le tempo voulu du preset ; le sien revient à l'arrêt
+				STD.prev_std = STD.prev_std or STD.bpm
+				STD.bpm = tonumber (c.bpm)
+			else
+				STD.prev_bpm = STD.prev_bpm or Temporal.TempoMap.read ():quarters_per_minute_at (Temporal.timepos_t (0))
+				set_tempo (tonumber (c.bpm))
+			end
 		end
 		STD_TEMPO (STD.bpm)
 		CLICK.grid = true                             -- le click ne compte plus : la grille le joue
@@ -1832,6 +1978,7 @@ local function std_cmd (c)
 		CLICK.grid = false
 		click_apply ()
 		if STD.prev_bpm then set_tempo (STD.prev_bpm); STD.prev_bpm = nil end   -- le tempo du preset revient après la prise
+		if STD.prev_std then STD_TEMPO (STD.prev_std); STD.prev_std = nil end
 		log ("standard : stop")
 	else
 		log ("standard : op inconnue " .. tostring (op))
@@ -2006,6 +2153,8 @@ end
 local function backing_load (c)
 	if not c.slug or not (c.dir or c.files) then log ("backing : load sans slug ni dossier"); return end
 	clear_jump ("chargement")
+	SONGTEMPO.load (type (c.tempo) == "string" and c.tempo or nil)   -- AVANT les stems (cf. SONGTEMPO)
+	CLICK.song_load (type (c.ticks) == "string" and c.ticks or nil)
 	local files = type (c.files) == "table" and c.files or nil
 	if files then for name in pairs (files) do backing_stem (name) end end   -- un stem hors des six : sa piste, à la demande
 	BACKING.len = 0
@@ -2043,10 +2192,13 @@ local function backing_load (c)
 	BACKING.loop = nil
 	locate (0)
 	BACKING.slug = (n > 0) and c.slug or nil
+	if n == 0 then                                   -- aucun stem posé : ni garde de tempo, ni click du morceau
+		SONGTEMPO.clear ("chanson sans stem")
+		CLICK.song_load (nil)
+	end
 	BACKING.last_fp = nil
 	service_mix ()
-	log (string.format ("backing : load %s — %d stem(s), %.1f s%s", tostring (c.slug), n, BACKING.len,
-		c.ticks and " (le click du morceau n'est pas encore joué ici)" or ""))
+	log (string.format ("backing : load %s — %d stem(s), %.1f s", tostring (c.slug), n, BACKING.len))
 end
 
 local function backing_cmd (c)
@@ -2060,6 +2212,8 @@ local function backing_cmd (c)
 		BACKING.bus:mute_control ():set_value (1, NG)
 		loop_set (nil)
 		BACKING.slug, BACKING.len, BACKING.loop = nil, 0, nil
+		SONGTEMPO.clear ("déchargement")
+		CLICK.song_load (nil)
 		log ("backing : unload")
 	elseif op == "seek" then
 		clear_jump ("seek")
@@ -2157,8 +2311,10 @@ local function backing_tick ()
 	end
 	if jumped or (B.last_pos and (pos < B.last_pos - 0.05 or pos > B.last_pos + 0.5)) then B.last_pub, B.last_fp = 0, nil end
 	B.last_pos = pos
+	SONGTEMPO.follow (pos)
 	local paused = (not rolling) and pos > 0.02
-	local fp = table.concat ({ B.slug, tostring (rolling), tostring (paused), math.floor (pos * 4), tostring (looping), B.ends }, "|")
+	local fp = table.concat ({ B.slug, tostring (rolling), tostring (paused), math.floor (pos * 4), tostring (looping), B.ends,
+		CLICK.song_n or 0 }, "|")
 	local stems = {}
 	for _, name in ipairs (B.order) do
 		local m = B.mix[name] or { mute = 0, vol = 1 }
@@ -2168,7 +2324,7 @@ local function backing_tick ()
 	if fp ~= B.last_fp and (not rolling or now_s () - B.last_pub >= 0.2) then
 		B.last_fp, B.last_pub = fp, now_s ()
 		write_file (BACKING_JSON, json_encode ({ present = true, slug = B.slug, playing = rolling, paused = paused, pos = pos, len = B.len,
-			loop = { on = looping, a = B.loop and B.loop.a or 0, b = B.loop and B.loop.b or 0 }, stems = stems, ends = B.ends, songclick = 0 }))
+			loop = { on = looping, a = B.loop and B.loop.a or 0, b = B.loop and B.loop.b or 0 }, stems = stems, ends = B.ends, songclick = CLICK.song_n or 0 }))
 	end
 end
 
@@ -2724,6 +2880,7 @@ local function perf_start (c)
 	end
 	rec_link ()
 	for _, t in pairs (REC.tracks) do t.route:rec_enable_control ():set_value (1, NG) end
+	local song_on = c.backing == true or (Session:transport_rolling () and BACKING_BUS and BACKING_BUS () ~= nil)
 	if BACKING_TAKE then BACKING_TAKE (true, c.backing == true) end
 	if Session:transport_rolling () then
 		-- le transport TOURNE déjà (une backing joue) : la prise s'y greffe, sans le ramener au début
@@ -2737,6 +2894,8 @@ local function perf_start (c)
 	end
 	REC.on, REC.pos, REC.pos_at = true, -1, now_s ()
 	REC.pair, REC.epoch_ms, REC.rolled_at = nil, nil, now_s ()
+	-- la carte de tempo de la chanson, relevée au DÉPART (une section ou un déchargement en cours de prise n'y change rien)
+	REC.tempo = song_on and SONGTEMPO.samples () or nil
 	perf_publish (true)
 	log (string.format ("prise : départ (%s, %d piste(s), prête en %.0f ms) -> %s", mode, REC_COUNT (), (now_s () - t0) * 1000, REC.file))
 end
@@ -2897,7 +3056,7 @@ local function perf_finalize ()
 	end
 	write_file (TAKE, json_encode ({ root = ROOT, file = REC.file, mode = REC.mode, started_at = REC.started,
 		started_epoch_ms = REC.epoch_ms,
-		sample_rate = Session:nominal_sample_rate (), tracks = tracks,
+		sample_rate = Session:nominal_sample_rate (), tracks = tracks, tempo = REC.tempo,
 		preview = preview and { out = preview.out, seq = preview.seq or 0, scene = preview.scene or "", extra = preview.extra } or nil }))
 	REC.preview = nil
 	-- l'assembleur : celui que le bridge a nommé au départ de la prise (son Python, son fichier) ; à défaut, celui du
