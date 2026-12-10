@@ -4047,7 +4047,11 @@ local function main ()
 		end
 		if now_s () >= next_clock then               -- le témoin du thread audio, au schéma de golem_clock.lua
 			next_clock = now_s () + 1.0
-			pcall (function () write_file (CLOCK, json_encode ({ ticks = AudioEngine:processed_samples (), t = now_s (), on = true })) end)
+			-- `bpm` = le tempo ENTENDU (la section en cours d'une chanson à carte des mesures, sinon la TempoMap) : sous REAPER
+			-- l'OSC /tempo/raw le donne au bridge ; ici personne ne le disait, et l'écran restait à 120 sur un morceau à 112
+			-- (test grandeur nature du 2026-12-10)
+			pcall (function () write_file (CLOCK, json_encode ({ ticks = AudioEngine:processed_samples (), t = now_s (), on = true,
+				bpm = SONGTEMPO.bpm or Temporal.TempoMap.read ():quarters_per_minute_at (Temporal.timepos_t (0)) })) end)
 		end
 		do
 			local ok, err = pcall (perf_tick)
