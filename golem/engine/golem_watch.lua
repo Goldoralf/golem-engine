@@ -4089,7 +4089,22 @@ local function main ()
 			local ok, err = pcall (verify_files)
 			if not ok then log ("ÉCHEC vérif fichiers : " .. tostring (err)) end
 		end
-		ARDOUR.LuaAPI.usleep (TICK_US)
+		-- L'ATTENTE DU TOUR, PAR TRANCHES DE 10 ms (2026-12-10) : une commande qui arrive pendant l'attente est lue tout de
+		-- suite, au lieu d'attendre jusqu'à 30 ms la fin du tour. Le reste du tour (prise, backing, accordeur…) garde son
+		-- rythme. Mesuré au rack : le chemin d'une scène, de la décision du bridge à l'accusé, faisait 50 ms en médiane,
+		-- dont jusqu'à 30 ms d'attente ici — au-dessus du budget de 40 ms des changements de scène.
+		do
+			local left = TICK_US
+			while left > 0 do
+				local d = left < 10000 and left or 10000
+				ARDOUR.LuaAPI.usleep (d)
+				left = left - d
+				if left > 0 then
+					local r = read_file (CMD)
+					if r and r ~= "" and r ~= last_raw then break end
+				end
+			end
+		end
 	end
 end
 
