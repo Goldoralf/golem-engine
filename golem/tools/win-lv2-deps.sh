@@ -12,10 +12,10 @@ ROOT=$(pwd)
 OUT="$ROOT/.deps/lv2"
 SRC="$ROOT/.deps/src/lv2"
 HERE="$ROOT/golem/tools/windows"
-NAM_URL=https://github.com/mikeoliphant/neural-amp-modeler-lv2/releases/download/v0.2.4/neural_amp_modeler_lv2_win_x64.zip
-NAM_SHA=e5724d0099bace96015f481582b545a0043cddf47176349655234d03433f9eed
-ZC_URL=https://x42-plugins.com/x42/win/x42-zconvolver-v0.7.2-w64-Setup.exe
-ZC_SHA=6e459046ba5264d9c9aba74e8056cd01d887124bf9a98d7397059808bcb18e3c
+NAM_GIT=https://github.com/mikeoliphant/neural-amp-modeler-lv2.git
+NAM_REV=27eabc746112d6d02fc2413ea3bd7ae3768dba0d      # tag v0.2.4
+ZC_GIT=https://github.com/x42/zconvo.lv2.git
+ZC_REV=05405cb508ec19ab725081e12dbf9979c6e95ae5       # v0.7.2 + "Work around double restore" (x42/zconvo.lv2#12)
 SFIZZ_URL=https://github.com/sfztools/sfizz-ui/releases/download/1.2.3/sfizz-1.2.3-win64.exe
 SFIZZ_SHA=56f57dfe443018e947b82b8e2bf4c9d824a9c961ff2b8eb6c5e929030b71b937
 SETBFREE_GIT=https://github.com/pantherb/setBfree.git
@@ -24,21 +24,36 @@ fetch() {   # url sha file : downloaded once, checked every time
   [ -f "$3" ] || { curl -fsSL -o "$3.part" "$1" && mv "$3.part" "$3"; }
   echo "$2  $3" | sha256sum -c --quiet - || { echo "$3: sha256 mismatch — not used" >&2; rm -f "$3"; exit 1; }
 }
-pacman -S --needed --noconfirm p7zip mingw-w64-ucrt-x86_64-innoextract mingw-w64-ucrt-x86_64-lv2 mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-pkgconf unzip make git >/dev/null
+pacman -S --needed --noconfirm p7zip mingw-w64-ucrt-x86_64-innoextract mingw-w64-ucrt-x86_64-lv2 mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-libsndfile mingw-w64-ucrt-x86_64-libsamplerate mingw-w64-ucrt-x86_64-fftw unzip make git >/dev/null
 mkdir -p "$SRC" "$OUT"
 cd "$SRC"
 
-# NAM LV2 : the official Windows build, as is
-fetch "$NAM_URL" "$NAM_SHA" nam.zip
-rm -rf nam && mkdir nam && unzip -q nam.zip -d nam
-b=$(find nam -type d -name neural_amp_modeler.lv2 | head -1); [ -n "$b" ] || { echo "neural_amp_modeler.lv2 not in the zip" >&2; exit 1; }
-rm -rf "$OUT/neural_amp_modeler.lv2" && cp -r "$b" "$OUT/"
+# NAM LV2 : rebuilt from v0.2.4 with golem's thread-safe worker patch. The official Windows build (and every release up
+# to 0.2.4) crashes the engine on quick patch changes: its worker queue races between restore() and the audio thread
+# (golem docs/audit-2026-10-14-crash-nam.md; the same patch golem's provision/install-nam.sh applies on Linux)
+[ -d nam/.git ] || git clone -q "$NAM_GIT" nam
+git -C nam fetch -q origin && git -C nam checkout -q -f "$NAM_REV" && git -C nam clean -qfdx
+git -C nam submodule update -q --init --recursive
+git -C nam apply "$HERE/nam-thread-safe-worker.patch"
+cmake -S nam -B nam/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_NATIVE_ARCH=OFF \
+  -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CXX_FLAGS=-D_USE_MATH_DEFINES \
+  "-DCMAKE_SHARED_LINKER_FLAGS=-static-libgcc -static-libstdc++ -static" >/dev/null
+cmake --build nam/build -j"$(nproc)" >/dev/null
+rm -rf "$OUT/neural_amp_modeler.lv2" && cp -r nam/build/neural_amp_modeler.lv2 "$OUT/"
+printf '%s' "mikeoliphant/neural-amp-modeler-lv2 $NAM_REV + nam-thread-safe-worker.patch" > "$OUT/neural_amp_modeler.lv2/golem-build.txt"
 
-# x42 zeroconvolv : the bundle inside the official NSIS installer
-fetch "$ZC_URL" "$ZC_SHA" zconvolver.exe
-rm -rf zc && 7z x -y -ozc zconvolver.exe >/dev/null
-b=$(find zc -type d -name zeroconvo.lv2 | head -1); [ -n "$b" ] || { echo "zeroconvo.lv2 not in the installer" >&2; exit 1; }
-rm -rf "$OUT/zeroconvo.lv2" && cp -r "$b" "$OUT/"
+# x42 zeroconvolv : rebuilt at upstream 05405cb plus golem's retired-engines patch (the patch file says why 05405cb
+# alone still crashes on Windows). The official 0.7.2 installer
+# predates it: two state restores ~40 ms apart on a fresh instance destroy the convolution engine being put online,
+# and the next run() reads freed memory (0xC0000005 in Convolver::run, measured 2026-12-21). Linked statically like
+# the official build: the dll needs only system DLLs
+[ -d zconvo/.git ] || git clone -q "$ZC_GIT" zconvo
+git -C zconvo fetch -q origin && git -C zconvo checkout -q -f "$ZC_REV" && git -C zconvo clean -qfdx
+git -C zconvo apply "$HERE/zconvo-retired-engines.patch"
+make -C zconvo -j"$(nproc)" XWIN=x86_64-w64-mingw32 STRIP=strip PKG_CONFIG="pkg-config --static" \
+  LV2LDFLAGS="-static -Wl,--as-needed" LDFLAGS=-static >/dev/null
+rm -rf "$OUT/zeroconvo.lv2" && cp -r zconvo/build "$OUT/zeroconvo.lv2"
+printf '%s' "x42/zconvo.lv2 $ZC_REV + zconvo-retired-engines.patch" > "$OUT/zeroconvo.lv2/golem-build.txt"
 
 # sfizz : the bundle inside the official Inno Setup installer, plus the controllers.ttl its build generates.
 # The installer and the folder it is extracted to must not share a stem: MSYS2 (like Cygwin) resolves "sfizz" to

@@ -26,6 +26,7 @@
  */
 
 #include <cctype>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <limits>
@@ -259,6 +260,15 @@ private:
 };
 
 static LV2World _world;
+
+/* golem : lilv compte les instances de chaque bibliothèque de plugin (LilvLib::refs) sans
+ * verrou, et décharge la bibliothèque quand le compte tombe à zéro. Ardour crée les instances
+ * dans un fil (le veilleur Lua, au rappel) pendant qu'il détruit celles de l'ancien rig dans un
+ * autre : un incrément et un décrément simultanés faussent le compte, et la DLL est déchargée
+ * sous une instance vivante (Windows, 2026-12-21 : 0xC0000005 dans LV2Plugin::activate, le
+ * descripteur LV2 hors de tout module chargé ; ou 0xC0000374, la LilvLib libérée puis relue).
+ * Création et destruction d'instances passent donc par ce seul verrou. */
+static std::mutex _lilv_instances_lock;
 
 static bool
 is_inside_bundle (std::string const& bundle_dir, std::string path)
@@ -714,7 +724,10 @@ LV2Plugin::init(const void* c_plugin, samplecnt_t rate)
 		_state_worker = new Worker(this, ring_size, false);
 	}
 
-	_impl->instance = lilv_plugin_instantiate(plugin, rate, _features);
+	{
+		std::lock_guard<std::mutex> lm (_lilv_instances_lock);
+		_impl->instance = lilv_plugin_instantiate(plugin, rate, _features);
+	}
 	_impl->name     = lilv_plugin_get_name(plugin);
 	_impl->author   = lilv_plugin_get_author_name(plugin);
 
@@ -1104,7 +1117,10 @@ LV2Plugin::~LV2Plugin ()
 	}
 #endif
 
-	lilv_instance_free(_impl->instance);
+	{
+		std::lock_guard<std::mutex> lm (_lilv_instances_lock);
+		lilv_instance_free(_impl->instance);
+	}
 	lilv_state_free(_impl->state);
 	lilv_node_free(_impl->name);
 	lilv_node_free(_impl->author);
@@ -2722,7 +2738,10 @@ LV2Plugin::cleanup()
 	DEBUG_TRACE(DEBUG::LV2, string_compose("%1 cleanup\n", name()));
 
 	deactivate();
-	lilv_instance_free(_impl->instance);
+	{
+		std::lock_guard<std::mutex> lm (_lilv_instances_lock);
+		lilv_instance_free(_impl->instance);
+	}
 	_impl->instance = NULL;
 }
 

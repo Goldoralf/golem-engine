@@ -276,6 +276,29 @@ GRAVE.sweep = function ()
 	GRAVE.held = kept
 	if freed > 0 then collectgarbage () end
 end
+-- UNE DLL LV2 N'EST JAMAIS DÉCHARGÉE (Windows 11, 2026-12-21). lilv compte les instances de chaque bibliothèque et la
+-- décharge (FreeLibrary) quand la dernière est libérée ; ce compte n'est pas protégé entre fils. Au rappel, les
+-- instances de l'ancien rig sont détruites hors du fil du veilleur pendant qu'il crée celles du nouveau : la DLL partait
+-- sous une instance vivante, et l'activer lisait son descripteur dans une mémoire rendue — 0xC0000005 dans
+-- LV2Plugin::activate (gdb : `instance->lv2_descriptor` hors de tout module, neural_amp_modeler.dll absente de la
+-- liste des modules), ou 0xC0000374. 3 bancs `--all --chain 30` sur 6 tombaient, toujours sur un rappel NAM → NAM ou
+-- un LV2 → le même. Linux ne le voyait pas : dlclose n'y décharge presque jamais une bibliothèque C++. Une instance
+-- ANCRE par bibliothèque, posée sur aucune route, jamais activée, gardée jusqu'à l'arrêt : le compte ne retombe jamais
+-- à zéro. Une bibliothèque = l'URI sans son « #… » : les kits d'avldrums (#BlondeBop, #BlackPearl…) ou les
+-- configurations de zeroconvolv sont une seule DLL, et une ancre par kit chargeait un kit entier pour rien.
+-- (une table GLOBALE : le fichier est à la limite des 200 variables locales de Lua)
+LV2PIN = { held = {} }
+LV2PIN.keep = function (uri)
+	if not uri or uri == "" then return end
+	local lib = uri:gsub ("#.*$", "")
+	if LV2PIN.held[lib] ~= nil then return end
+	LV2PIN.held[lib] = false                        -- une seule tentative par bibliothèque, même ratée
+	local ok, p = pcall (function () return ARDOUR.LuaAPI.new_plugin (Session, uri, ARDOUR.PluginType.LV2, "") end)
+	if ok and p and not p:isnil () then
+		LV2PIN.held[lib] = p
+		log ("  LV2 ancré (jamais déchargé) : " .. uri)
+	end
+end
 -- L'HORLOGE MIDI (sa section plus bas) : une table GLOBALE — le fichier est à la limite des 200 locales de Lua.
 -- `ports[appareil]` = ses ports de SORTIE, relevés quand midi_device_ports ouvre un clavier.
 -- ⚠ SON NOM N'EST PAS « CLOCK » : `local CLOCK` (plus haut) est le chemin du TÉMOIN du fil audio (presets/.clock.json).
@@ -647,6 +670,7 @@ end
 local function add_block (r, spec, nch)
 	local p
 	if spec.plugin.lv2 then
+		LV2PIN.keep (spec.plugin.lv2)
 		p = ARDOUR.LuaAPI.new_plugin (Session, spec.plugin.lv2, ARDOUR.PluginType.LV2, "")
 	elseif spec.plugin.vst3 then
 		local okn, errn = pcall (function () p = ARDOUR.LuaAPI.new_plugin (Session, spec.plugin.vst3, ARDOUR.PluginType.VST3, "") end)
@@ -1673,6 +1697,7 @@ local function drums_kit (kp)
 	end
 	DRUMS.kit_sig = nil
 	if not kp or not kp.lv2 then return false end
+	LV2PIN.keep (kp.lv2)
 	local p = ARDOUR.LuaAPI.new_plugin (Session, kp.lv2, ARDOUR.PluginType.LV2, "")
 	if p:isnil () then log ("  boîte à rythmes : plugin de kit absent " .. tostring (kp.lv2)); return false end
 	CHAIN.pre (DRUMS.route, p)                       -- avant le fader : le trim du mixer agit sur le kit
@@ -1852,6 +1877,7 @@ local function std_instrument (id, uri, files)
 	for prop, path in pairs (files or {}) do sig = sig .. "|" .. prop .. "=" .. path end
 	if part.proc and part.sig == sig then return true end
 	if part.proc then GRAVE.keep (part.proc); part.route:remove_processor (part.proc, nil, true); part.proc = nil; collectgarbage () end
+	LV2PIN.keep (uri)
 	local p = ARDOUR.LuaAPI.new_plugin (Session, uri, ARDOUR.PluginType.LV2, "")
 	if p:isnil () then log ("  standard : instrument absent pour " .. id .. " (" .. uri .. ")"); return false end
 	CHAIN.pre (part.route, p)
@@ -2382,6 +2408,7 @@ local function sample_kit ()
 		end
 	end
 	if not SAMPLE.proc then
+		LV2PIN.keep ("http://sfztools.github.io/sfizz")
 		SAMPLE.proc = ARDOUR.LuaAPI.new_plugin (Session, "http://sfztools.github.io/sfizz", ARDOUR.PluginType.LV2, "")
 		if SAMPLE.proc:isnil () then SAMPLE.proc = nil; error ("sfizz introuvable") end
 		CHAIN.pre (SAMPLE.route, SAMPLE.proc)
