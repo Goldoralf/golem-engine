@@ -2049,6 +2049,54 @@ local function tuner_cmd (c)
 	log ("accordeur " .. (TUNER.on and ("ARMÉ sur l'entrée " .. TUNER.input) or "coupé"))
 end
 
+-- LES METERS D'UN BLOC (golem bridge/routes_dev.py, action `meters` ; sous REAPER : meters_arm de golem_apply.lua) :
+-- `names` = des meters golem-fx par leur nom (paramètres VST3 en lecture seule, que le plugin publie par ses changements
+-- de sortie : get_parameter rend la valeur PLEINE, en unités du plugin) — les crans liveN_* de l'anti-larsen pour le
+-- Ring out. Armé une fois pour `hold` secondes (600 au plus), écrit dans presets/.meters.json à ~10 Hz, avec la crête
+-- de la route (peak_db) comme le fichier de REAPER. Le bridge le relit (/api/meters/read).
+-- (AUCUNE locale de plus : le bloc principal du fichier est pile à la limite de 200 locales de Lua, et RIG est
+-- recréé à chaque rappel — l'état vit dans une globale, comme _G._GOLEM_METERS sous REAPER)
+METERS = { b = nil, until_t = 0, next_t = 0, named = {}, JSON = ROOT .. "/presets/.meters.json" }
+METERS.arm = function (c)
+	local b = RIG.blocks[tostring (c.block or "")]
+	if not b then
+		METERS.b = nil
+		log ("  meters : bloc absent « " .. tostring (c.block) .. " »")
+		return
+	end
+	local named, want = {}, {}
+	for _, n in ipairs (type (c.names) == "table" and c.names or {}) do want[tostring (n)] = true end
+	local pl = b.proc:to_insert ():plugin (0)
+	for i = 0, pl:parameter_count () - 1 do
+		if pl:parameter_is_output (i) and pl:parameter_is_control (i) and want[pl:parameter_label (i)] then
+			named[#named + 1] = { name = pl:parameter_label (i), i = i }
+		end
+	end
+	METERS.b, METERS.named, METERS.next_t = b, named, 0
+	METERS.until_t = now_s () + math.min (tonumber (c.hold) or 10, 600)
+	log ("  meters : bloc " .. tostring (c.block) .. ", " .. #named .. " meter(s) nommé(s)")
+end
+METERS.publish = function ()
+	local b = METERS.b
+	if not b then return end
+	local t = now_s ()
+	if t > METERS.until_t then METERS.b = nil; return end
+	if t < METERS.next_t then return end
+	METERS.next_t = t + 0.1
+	local pl = b.proc:to_insert ():plugin (0)
+	local vals = {}
+	for _, m in ipairs (METERS.named) do vals[m.name] = pl:get_parameter (m.i) or 0 end
+	local pk = -150
+	local okm, mt = pcall (function () return b.route:peak_meter () end)
+	if okm and mt then
+		for ch = 0, 1 do
+			local ok, v = pcall (function () return mt:meter_level (ch, ARDOUR.MeterType.MeterPeak) end)
+			if ok and v and v > pk then pk = v end
+		end
+	end
+	write_file (METERS.JSON, json_encode ({ peak_db = math.max (pk, -150), gr_db = 0, gr_ok = false, t = t, vals = vals }))
+end
+
 local function tuner_publish ()
 	if not TUNER.on then
 		if not TUNER.off_written then
@@ -3743,6 +3791,7 @@ local ACTIONS = {
 	end,
 	-- QUI COÛTE (diagnostic, 2026-11-13 : 92 % de charge DSP à 192 échantillons, des décrochages que REAPER n'a pas) :
 	-- le temps de calcul de CHAQUE plugin, mesuré par Ardour (PluginInsert:get_stats, µs par cycle), route par route.
+	meters = function (c) METERS.arm (c) end,
 	dspstats = function (c)
 		local out = { at = os.time (), buffer = Session:get_block_size (), routes = {} }
 		for r in Session:get_routes ():iter () do
@@ -4091,6 +4140,10 @@ local function main ()
 			pcall (std_publish)
 		end
 		pcall (tuner_publish)
+		do
+			local ok, err = pcall (METERS.publish)
+			if not ok then METERS.b = nil; log ("ÉCHEC meters : " .. tostring (err)) end
+		end
 		if OSR.mod then
 			local ok, err = pcall (OSR.mod.tick, now_s (), ROOT .. "/presets/.bus.json")
 			if not ok then log ("ÉCHEC étage de sortie : " .. tostring (err)) end
